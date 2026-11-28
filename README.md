@@ -38,7 +38,7 @@ pnpm atlas doctor
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 ```
 
-Browser smoke (reference repo workflow, not default consumer CI):
+Browser smoke (reference repo CI job, not default consumer CI):
 
 ```bash
 CI=true pnpm --filter @atlas/web test:e2e --project=chromium
@@ -54,8 +54,7 @@ pnpm smoke -- https://atlas-reference-app.vercel.app
 
 | Workflow | Purpose |
 | --- | --- |
-| `.github/workflows/ci.yml` | Generated consumer baseline (install, Doctor, lint, typecheck, test, build) |
-| `.github/workflows/e2e.yml` | Reference Playwright smoke (chromium) |
+| `.github/workflows/ci.yml` | Full gate on PRs to `staging`/`main` and the merge queue: consumer baseline (install, Doctor, lint, typecheck, test, build), reference Playwright smoke (chromium), and the `Full check` aggregate status |
 | `.github/workflows/production-synthetics.yml` | Scheduled production HTTP smoke (every 30 minutes) |
 
 ## Operations documentation
