@@ -1,12 +1,14 @@
-# Consumer-owned GitHub Actions baseline from `atlas init`.
-# Runs on GitHub-hosted Ubuntu. No BlitzCraft runners, repository secrets, or Atlas
-# maintainer jobs. Playwright E2E is omitted: it needs browser install and a running app.
+# Consumer-owned GitHub Actions baseline from `atlas init`, adapted for fast-first:
+# local work runs only scoped checks; this workflow is the full gate on PRs to staging/main
+# and in the merge queue. Runs on GitHub-hosted Ubuntu. No BlitzCraft runners, repository
+# secrets, or Atlas maintainer jobs. The reference-app Playwright smoke (formerly e2e.yml)
+# lives here so `Full check` can require it.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [staging, main]
+  merge_group:
 
 permissions:
   contents: read
@@ -50,3 +52,54 @@ jobs:
 
       - name: Production build
         run: pnpm build
+
+  playwright:
+    name: Browser smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright browser
+        run: pnpm exec playwright install --with-deps chromium
+        working-directory: apps/web
+
+      - name: Run Playwright (chromium)
+        run: pnpm --filter @atlas/web test:e2e --project=chromium
+        env:
+          CI: true
+          AUTH_SESSION_SECRET: ci-e2e-session-secret-32-chars-min
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report
+          retention-days: 7
+
+  full-check:
+    # Single stable status for branch rulesets to require.
+    name: Full check
+    if: always()
+    needs: [ci, playwright]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All required jobs passed
+        run: |
+          echo '${{ toJSON(needs) }}'
+          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "false" ]
