@@ -8,20 +8,104 @@ name: CI
 on:
   pull_request:
     branches: [staging, main]
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
+  push:
+    branches: [staging, main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A new PR push cancels the older run. Pushes and merge-queue runs get their own group, so they
+  # are never cancelled, running or pending.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Push only: skip when this exact tree already passed a Full check, which records it as an artifact
+  # named after the tree. Any lookup failure runs the check. No repo code.
+  plan:
+    name: Plan
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - name: Look for a passed Full check of this tree
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1"
+          }
+          pick() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["tree"]["sha"] if sys.argv[1] == "tree" else d["sha"])' "$1"; }
+          skip=false
+          marker=
+          if tree="$(api "git/commits/${GITHUB_SHA}" | pick tree)"; then
+            marker="full-check-passed-${tree}"
+          fi
+          if [ -n "${marker}" ]; then
+            found="$(api "actions/artifacts?name=${marker}&per_page=20" | python3 -c '
+          import json, sys
+          ok = [a for a in json.load(sys.stdin)["artifacts"]
+                if not a["expired"]
+                and a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"]]
+          print(ok[0]["workflow_run"]["id"] if ok else "")')" || found=
+            if [ -n "${found}" ]; then
+              skip=true
+              echo "Tree already passed a Full check in run ${found}."
+            fi
+          fi
+          echo "skip=${skip}" >> "${GITHUB_OUTPUT}"
+
+  # Draft PRs: lint and typecheck of affected packages only. HEAD^1 is the PR base.
+  quick:
+    name: Quick check
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint and typecheck affected packages
+        run: pnpm exec turbo run lint typecheck --affected
+        env:
+          TURBO_SCM_BASE: HEAD^1
+          TURBO_SCM_HEAD: HEAD
+
   ci:
     name: Quality
+    needs: [plan]
+    if: >-
+      !cancelled() && !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
+      (github.event_name != 'push' || needs.plan.outputs.skip == 'false')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -55,8 +139,12 @@ jobs:
 
   playwright:
     name: Browser smoke
+    needs: [plan]
+    if: >-
+      !cancelled() && !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
+      (github.event_name != 'push' || needs.plan.outputs.skip == 'false')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -91,15 +179,64 @@ jobs:
           path: apps/web/playwright-report
           retention-days: 7
 
+  # Single stable status. Fails closed and runs no repository code. It never reports as "Full check"
+  # on a draft, so a skipped or partial run cannot satisfy a required status.
   full-check:
-    # Single stable status for branch rulesets to require.
-    name: Full check
-    if: always()
-    needs: [ci, playwright]
+    name:
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft check' ||
+      'Full check' }}
+    needs: [plan, quick, ci, playwright]
+    if: >-
+      always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: All required jobs passed
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.result }}
+          SKIP: ${{ needs.plan.outputs.skip }}
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          QUICK: ${{ needs.quick.result }}
+          R0: ${{ needs.ci.result }}
+          R1: ${{ needs.playwright.result }}
         run: |
-          echo '${{ toJSON(needs) }}'
-          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "false" ]
+          set -euo pipefail
+          if [ "${DRAFT}" = "true" ]; then
+            [ "${QUICK}" = "success" ] || { echo "::error::Quick check: ${QUICK}"; exit 1; }
+            exit 0
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            [ "${PLAN}" = "success" ] || { echo "::error::plan: ${PLAN}"; exit 1; }
+          fi
+          want=success
+          [ "${SKIP}" = "true" ] && want=skipped
+          for result in "${R0}" "${R1}"; do
+            [ "${result}" = "${want}" ] || { echo "::error::job result ${result}, expected ${want}"; exit 1; }
+          done
+          api() {
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1"
+          }
+          pick() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["tree"]["sha"] if sys.argv[1] == "tree" else d["sha"])' "$1"; }
+          marker=
+          if tree="$(api "git/commits/${GITHUB_SHA}" | pick tree)"; then
+            marker="full-check-passed-${tree}"
+          fi
+          echo "marker=${marker}" >> "${GITHUB_OUTPUT}"
+          echo "${GITHUB_RUN_ID}" > "${RUNNER_TEMP}/full-check-passed"
+
+      - name: Record passed tree
+        if:
+          needs.plan.outputs.skip != 'true' && !(github.event_name == 'pull_request' &&
+          github.event.pull_request.draft) && steps.gate.outputs.marker != ''
+        # Best effort: a missing marker only means the push runs the full check.
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.gate.outputs.marker }}
+          path: ${{ runner.temp }}/full-check-passed
+          retention-days: 14
+          overwrite: true
